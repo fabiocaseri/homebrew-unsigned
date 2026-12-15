@@ -1,0 +1,235 @@
+name: RAR architecture bump feasibility
+
+on:
+  push:
+    branches:
+      - feat/rar-architecture-aware-updates
+
+permissions: {}
+
+jobs:
+  fixture:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      HOMEBREW_DEVELOPER: "1"
+    steps:
+      - name: Exercise architecture-specific cask bumps
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP}/rar-fixture.XXXXXXXX")"
+          export XDG_CONFIG_HOME="${work}/config"
+          export HOMEBREW_CACHE="${work}/cache"
+          export FIXTURE_ROOT="${work}"
+          mkdir -p "${work}/artifacts" "${XDG_CONFIG_HOME}" "${HOMEBREW_CACHE}"
+          brew --version
+          sw_vers
+          uname -m
+
+          # Only plain text is served; no application or vendor binary is used.
+          python3 <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import pathlib
+          import tarfile
+
+          root = pathlib.Path(os.environ["FIXTURE_ROOT"])
+          hashes = {}
+          for arch, version in (("arm", "100"), ("arm64", "110"),
+                                ("x64", "100"), ("x64", "110")):
+              path = root / "artifacts" / f"rarmacos-{arch}-{version}.tar.gz"
+              content = f"synthetic {arch} {version}\n".encode()
+              with tarfile.open(path, "w:gz") as archive:
+                  entry = tarfile.TarInfo("fixture.txt")
+                  entry.size = len(content)
+                  archive.addfile(entry, io.BytesIO(content))
+              hashes[f"{arch}-{version}"] = hashlib.sha256(path.read_bytes()).hexdigest()
+          (root / "hashes.json").write_text(json.dumps(hashes))
+          PY
+
+          python3 -m http.server 18743 --bind 127.0.0.1 --directory "${work}/artifacts" >"${work}/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "${server_pid}" 2>/dev/null || true' EXIT
+          for attempt in 1 2 3 4 5; do
+            curl --fail --silent http://127.0.0.1:18743/ >/dev/null && break
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:18743/ >/dev/null
+          if ! kill -0 "${server_pid}" 2>/dev/null; then
+            cat "${work}/server.log"
+            echo "::error::Synthetic artifact server did not start"
+            exit 1
+          fi
+          curl --fail --silent http://127.0.0.1:18743/rarmacos-arm-100.tar.gz >"${work}/served.tar.gz"
+          cmp "${work}/artifacts/rarmacos-arm-100.tar.gz" "${work}/served.tar.gz"
+
+          tap="$(brew --repository)/Library/Taps/fixture/homebrew-rar-test"
+          test ! -e "${tap}"
+          mkdir -p "${tap}/Casks"
+          git -C "${tap}" init --quiet
+          export FIXTURE_RECIPE="${tap}/Casks/rar-fixture.rb"
+          python3 <<'PY'
+          import json
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["FIXTURE_ROOT"])
+          hashes = json.loads((root / "hashes.json").read_text())
+          source = '''cask "rar-fixture" do
+            on_arm do
+              version "1.00"
+              sha256 "ARM_SHA"
+            end
+            on_intel do
+              version "1.00"
+              sha256 "INTEL_SHA"
+            end
+            arch arm: (version.to_s == "1.00" ? "arm" : "arm64"), intel: "x64"
+            url "http://127.0.0.1:18743/rarmacos-#{arch}-#{version.no_dots}.tar.gz"
+            name "Synthetic RAR fixture"
+            desc "Disposable test fixture"
+            homepage "https://example.com/"
+            depends_on :macos
+            artifact "fixture.txt", target: "#{HOMEBREW_PREFIX}/fixture.txt"
+          end
+          '''.replace("ARM_SHA", hashes["arm-100"]).replace("INTEL_SHA", hashes["x64-100"])
+          pathlib.Path(os.environ["FIXTURE_RECIPE"]).write_text(source)
+          (root / "baseline.rb").write_text(source)
+          PY
+
+          # A real Git HEAD is local to this disposable tap; no remote is configured.
+          git -C "${tap}" add Casks/rar-fixture.rb
+          git -C "${tap}" -c user.name='Fixture' -c user.email='fixture@example.com' \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null \
+            commit --quiet -m 'Create synthetic cask fixture'
+          git -C "${tap}" rev-parse --verify HEAD
+          test -z "$(git -C "${tap}" remote)"
+
+          # Verify Homebrew's effective trust path before creating the trust entry.
+          cat >"${work}/trust-path.rb" <<'RUBY'
+          require "trust"
+          expected = Pathname(ENV.fetch("XDG_CONFIG_HOME"))/"homebrew/trust.json"
+          actual = Homebrew::Trust.trust_file
+          abort "Unexpected Homebrew trust path: #{actual}" unless actual == expected
+          puts "Fixture trust store: #{actual}"
+          RUBY
+          brew ruby "${work}/trust-path.rb"
+          brew trust --cask fixture/rar-test/rar-fixture
+          test -f "${XDG_CONFIG_HOME}/homebrew/trust.json"
+
+          # Evaluate through Homebrew's cask loader for both simulated CPUs.
+          cat >"${work}/inspect.rb" <<'RUBY'
+          require "json"
+          require "cask/cask_loader"
+          result = {}
+          [:arm, :intel].each do |arch|
+            Homebrew::SimulateSystem.with(os: MacOS.version.to_sym, arch: arch) do
+              cask = Cask::CaskLoader.from_path(Pathname(ENV.fetch("FIXTURE_RECIPE")))
+              result[arch] = { version: cask.version.to_s, sha256: cask.sha256.to_s, url: cask.url.to_s }
+            end
+          end
+          puts JSON.generate(result)
+          RUBY
+
+          verify_case() {
+            local arm="$1" intel="$2"
+            if ! brew ruby "${work}/inspect.rb" >"${work}/actual.json"; then
+              echo "::error::Homebrew cask inspection failed"
+              exit 1
+            fi
+            ARM_VERSION="${arm}" INTEL_VERSION="${intel}" python3 <<'PY'
+          import json
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["FIXTURE_ROOT"])
+          hashes = json.loads((root / "hashes.json").read_text())
+          actual = json.loads((root / "actual.json").read_text())
+          expected_source = (root / "baseline.rb").read_text()
+          for cpu, key, version in (("arm", "arm", os.environ["ARM_VERSION"]),
+                                    ("intel", "x64", os.environ["INTEL_VERSION"])):
+              new_arch = "arm64" if cpu == "arm" and version == "1.10" else key
+              number = version.replace(".", "")
+              expected = {"version": version, "sha256": hashes[f"{new_arch}-{number}"],
+                          "url": f"http://127.0.0.1:18743/rarmacos-{new_arch}-{number}.tar.gz"}
+              if actual[cpu] != expected:
+                  raise SystemExit(f"{cpu}: observed {actual[cpu]!r}, expected {expected!r}")
+              if version != "1.00":
+                  old_hash = hashes[f"{key}-100"]
+                  old_stanzas = f'version "1.00"\n    sha256 "{old_hash}"'
+                  if expected_source.count(old_stanzas) != 1:
+                      raise SystemExit(f"{cpu}: ambiguous baseline stanza")
+                  expected_source = expected_source.replace(old_stanzas,
+                      f'version "1.10"\n    sha256 "{expected["sha256"]}"', 1)
+          (root / "expected.rb").write_text(expected_source)
+          print(json.dumps(actual, indent=2))
+          PY
+            if ! cmp "${work}/expected.rb" "${FIXTURE_RECIPE}"; then
+              echo "::error::Fixture recipe differs from the exact expected version/checksum changes"
+              exit 1
+            fi
+          }
+
+          # Verify the original arm/x64 filename mapping before attempting bumps.
+          verify_case 1.00 1.00
+
+          run_case() {
+            local label="$1" arm="$2" intel="$3" diff_status=0
+            cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
+            local args=()
+            [[ "${arm}" == 1.10 ]] && args+=(--version-arm=1.10)
+            [[ "${intel}" == 1.10 ]] && args+=(--version-intel=1.10)
+            echo "::group::${label}"
+            brew bump-cask-pr --write-only --no-audit --no-style "${args[@]}" fixture/rar-test/rar-fixture
+            diff -u "${work}/baseline.rb" "${FIXTURE_RECIPE}" || diff_status=$?
+            if [[ "${diff_status}" != 1 ]]; then
+              echo "::error::Expected a recipe diff; diff returned ${diff_status}"
+              exit 1
+            fi
+            verify_case "${arm}" "${intel}"
+            echo "::endgroup::"
+          }
+
+          run_case arm-only 1.10 1.00
+          run_case intel-only 1.00 1.10
+          run_case combined 1.10 1.10
+
+          # A non-version field alteration must not match the reviewed baseline.
+          cp "${work}/expected.rb" "${work}/tampered.rb"
+          printf '\n# unexpected change\n' >>"${work}/tampered.rb"
+          if cmp -s "${work}/expected.rb" "${work}/tampered.rb"; then
+            echo "::error::Unexpected recipe change was accepted"
+            exit 1
+          fi
+
+          cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
+          http_status="$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18743/rarmacos-arm64-999.tar.gz)"
+          if [[ "${http_status}" != 404 ]]; then
+            echo "::error::Expected missing fixture artifact to return HTTP 404, got ${http_status}"
+            exit 1
+          fi
+          if brew bump-cask-pr --write-only --no-audit --no-style --version-arm=9.99 fixture/rar-test/rar-fixture >"${work}/missing.log" 2>&1; then
+            echo "::error::Missing artifact was accepted"
+            exit 1
+          fi
+          cat "${work}/missing.log"
+          if ! grep -q '404' "${work}/missing.log"; then
+            echo "::error::Bump failed without evidence of the missing artifact"
+            exit 1
+          fi
+          cmp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
+
+          # Fixture-only checksum check: this uses shasum, not Homebrew verification.
+          artifact="${work}/artifacts/rarmacos-arm-100.tar.gz"
+          if printf '%064d  %s\n' 0 "${artifact}" | shasum -a 256 -c; then
+            echo "::error::Invalid checksum was accepted"
+            exit 1
+          fi
+          echo "Missing artifact rejected; fixture-only shasum mismatch detected."
