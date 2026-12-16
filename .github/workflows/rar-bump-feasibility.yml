@@ -115,12 +115,12 @@ jobs:
           # Verify Homebrew's effective trust path before creating the trust entry.
           cat >"${work}/trust-path.rb" <<'RUBY'
           require "trust"
-          expected = Pathname(ENV.fetch("XDG_CONFIG_HOME"))/"homebrew/trust.json"
+          expected = Pathname(ARGV.fetch(0))/"homebrew/trust.json"
           actual = Homebrew::Trust.trust_file
           abort "Unexpected Homebrew trust path: #{actual}" unless actual == expected
           puts "Fixture trust store: #{actual}"
           RUBY
-          brew ruby "${work}/trust-path.rb"
+          brew ruby "${work}/trust-path.rb" "${XDG_CONFIG_HOME}"
           brew trust --cask fixture/rar-test/rar-fixture
           test -f "${XDG_CONFIG_HOME}/homebrew/trust.json"
 
