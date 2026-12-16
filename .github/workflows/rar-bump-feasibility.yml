@@ -31,6 +31,18 @@ jobs:
           sw_vers
           uname -m
 
+          # Fetch only this public repository's triggering commit, without credentials.
+          [[ "${GITHUB_REPOSITORY}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          git init -q "${work}/source"
+          git -C "${work}/source" fetch --quiet --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -C "${work}/source" checkout --quiet --detach FETCH_HEAD
+          [[ "$(git -C "${work}/source" rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+          for test in discover-rar-test check-rar-candidates-test evaluate-rar-test rar-workflow-test validate-update-diff-test; do
+            ruby "${work}/source/tests/${test}.rb"
+          done
+
           # Only plain text is served; no application or vendor binary is used.
           python3 <<'PY'
           import hashlib
@@ -111,6 +123,16 @@ jobs:
             commit --quiet -m 'Create synthetic cask fixture'
           git -C "${tap}" rev-parse --verify HEAD
           test -z "$(git -C "${tap}" remote)"
+
+          # The production validator reads HEAD:Casks/rar.rb; give it a real,
+          # isolated Git baseline containing the same synthetic cask source.
+          mkdir -p "${work}/validation/Casks"
+          cp "${work}/baseline.rb" "${work}/validation/Casks/rar.rb"
+          git -C "${work}/validation" init -q
+          git -C "${work}/validation" add Casks/rar.rb
+          git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Synthetic validation baseline'
+          test -z "$(git -C "${work}/validation" remote)"
 
           # Verify Homebrew's effective trust path before creating the trust entry.
           cat >"${work}/trust-path.rb" <<'RUBY'
@@ -194,12 +216,31 @@ jobs:
               exit 1
             fi
             verify_case "${arm}" "${intel}"
+            cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
+            arm_sha="$(ruby -rjson -e 'j=JSON.parse(File.read(ARGV[0])); puts j.fetch(ARGV[1])' "${work}/hashes.json" "$([[ "${arm}" == 1.00 ]] && echo arm-100 || echo arm64-110)")"
+            intel_sha="$(ruby -rjson -e 'j=JSON.parse(File.read(ARGV[0])); puts j.fetch(ARGV[1])' "${work}/hashes.json" "x64-${intel//./}")"
+            (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
+              1.00 "${arm}" "${arm_sha}" 1.00 "${intel}" "${intel_sha}")
             echo "::endgroup::"
           }
 
           run_case arm-only 1.10 1.00
           run_case intel-only 1.00 1.10
           run_case combined 1.10 1.10
+
+          # Start from an already-diverged committed fixture and converge Intel.
+          cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
+          brew bump-cask-pr --write-only --no-audit --no-style --version-arm=1.10 fixture/rar-test/rar-fixture
+          cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
+          git -C "${work}/validation" add Casks/rar.rb
+          git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Diverged synthetic baseline'
+          brew bump-cask-pr --write-only --no-audit --no-style --version-intel=1.10 fixture/rar-test/rar-fixture
+          cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
+          arm_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("arm64-110")' "${work}/hashes.json")"
+          intel_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("x64-110")' "${work}/hashes.json")"
+          (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
+            1.10 1.10 "${arm_sha}" 1.00 1.10 "${intel_sha}")
 
           # A non-version field alteration must not match the reviewed baseline.
           cp "${work}/expected.rb" "${work}/tampered.rb"
@@ -233,3 +274,22 @@ jobs:
             exit 1
           fi
           echo "Missing artifact rejected; fixture-only shasum mismatch detected."
+
+          # Check the proposed RAR cask without installing its artifacts.
+          audit_tap="$(brew --repository)/Library/Taps/fixture/homebrew-rar-audit"
+          test ! -e "${audit_tap}"
+          mkdir -p "${audit_tap}/Casks"
+          cp "${work}/source/Casks/rar.rb" "${audit_tap}/Casks/rar.rb"
+          git -C "${audit_tap}" init -q
+          git -C "${audit_tap}" add Casks/rar.rb
+          git -C "${audit_tap}" -c user.name='Fixture' -c user.email='fixture@example.com' \
+            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Audit fixture'
+          brew trust --cask fixture/rar-audit/rar
+          style_rc=0
+          audit_rc=0
+          brew style "${audit_tap}/Casks/rar.rb" || style_rc=$?
+          brew audit --cask --strict fixture/rar-audit/rar || audit_rc=$?
+          if [[ "${style_rc}" != 0 || "${audit_rc}" != 0 ]]; then
+            echo "::error::Homebrew style exit ${style_rc}; audit exit ${audit_rc}."
+            exit 1
+          fi
