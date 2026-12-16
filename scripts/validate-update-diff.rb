@@ -31,7 +31,7 @@ if ARGV.first == "rar-cask"
     abort "Refusing #{arch} downgrade" if comparison.negative?
     abort "Ambiguous #{arch} version change" if comparison.zero? && old_version != new_version
 
-    block = /^  on_#{arch} do\n    version "([^"]+)"\n    sha256 "([0-9a-f]{64})"\n  end$/
+    block = /^  on_#{arch} do\n    version "([^"]+)"\n    sha256 "([0-9a-f]{64})"\n/
     matches = base.to_enum(:scan, block).map { Regexp.last_match }
     declarations = base.scan(/^[ \t]*on_#{arch}\b/)
     abort "Ambiguous or unsupported #{arch} block" unless matches.length == 1 && declarations.length == 1
@@ -45,7 +45,7 @@ if ARGV.first == "rar-cask"
       changed = true
     end
 
-    replacement = "  on_#{arch} do\n    version \"#{new_version}\"\n    sha256 \"#{new_sha}\"\n  end"
+    replacement = "  on_#{arch} do\n    version \"#{new_version}\"\n    sha256 \"#{new_sha}\"\n"
     expected.sub!(block) { replacement }
   end
 

@@ -28,8 +28,8 @@ class ValidateUpdateDiffTest < Minitest::Test
   end
 
   def replace_block(arch, old_version, old_sha, new_version, new_sha)
-    old = "  on_#{arch} do\n    version \"#{old_version}\"\n    sha256 \"#{old_sha}\"\n  end"
-    new_block = "  on_#{arch} do\n    version \"#{new_version}\"\n    sha256 \"#{new_sha}\"\n  end"
+    old = "  on_#{arch} do\n    version \"#{old_version}\"\n    sha256 \"#{old_sha}\"\n"
+    new_block = "  on_#{arch} do\n    version \"#{new_version}\"\n    sha256 \"#{new_sha}\"\n"
     raise "missing fixture block" unless @current.include?(old)
 
     @current = @current.sub(old, new_block)
@@ -91,6 +91,21 @@ class ValidateUpdateDiffTest < Minitest::Test
     replace_block("arm", "7.23", ARM_OLD, "7.30", ARM_NEW)
     @current << "# unexpected\n"
     assert_result false, rar("7.23", "7.30", ARM_NEW, "7.23", "7.23", INTEL_OLD)
+  end
+
+  def test_rejects_url_architecture_and_stanza_changes
+    replace_block("arm", "7.23", ARM_OLD, "7.30", ARM_NEW)
+    updated = @current.dup
+    [
+      ["https://www.rarlab.com/rar/", "https://example.com/"],
+      ['"arm64"', '"x64"'],
+      ["  on_intel do", "  on_arm do"],
+      ['  name "RAR Archiver"', '  name "Changed"'],
+    ].each do |old, replacement|
+      @current = updated.sub(old, replacement)
+      refute_equal updated, @current
+      assert_result false, rar("7.23", "7.30", ARM_NEW, "7.23", "7.23", INTEL_OLD)
+    end
   end
 
   def test_rejects_invalid_unchanged_or_unexpected_checksums

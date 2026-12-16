@@ -98,13 +98,20 @@ jobs:
             on_arm do
               version "1.00"
               sha256 "ARM_SHA"
+
+              arm = if version.to_s == "1.00"
+                "arm"
+              else
+                "arm64"
+              end
+              url "http://127.0.0.1:18743/rarmacos-#{arm}-#{version.no_dots}.tar.gz"
             end
             on_intel do
               version "1.00"
               sha256 "INTEL_SHA"
+
+              url "http://127.0.0.1:18743/rarmacos-x64-#{version.no_dots}.tar.gz"
             end
-            arch arm: (version.to_s == "1.00" ? "arm" : "arm64"), intel: "x64"
-            url "http://127.0.0.1:18743/rarmacos-#{arch}-#{version.no_dots}.tar.gz"
             name "Synthetic RAR fixture"
             desc "Disposable test fixture"
             homepage "https://example.com/"
@@ -133,6 +140,7 @@ jobs:
           git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
             -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Synthetic validation baseline'
           test -z "$(git -C "${work}/validation" remote)"
+          git -C "${work}/validation" show HEAD:Casks/rar.rb | cmp - "${work}/baseline.rb"
 
           # Verify Homebrew's effective trust path before creating the trust entry.
           cat >"${work}/trust-path.rb" <<'RUBY'
@@ -228,27 +236,77 @@ jobs:
           run_case intel-only 1.00 1.10
           run_case combined 1.10 1.10
 
-          # Start from an already-diverged committed fixture and converge Intel.
-          cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
-          brew bump-cask-pr --write-only --no-audit --no-style --version-arm=1.10 fixture/rar-test/rar-fixture
-          cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
-          git -C "${work}/validation" add Casks/rar.rb
-          git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
-            -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Diverged synthetic baseline'
-          brew bump-cask-pr --write-only --no-audit --no-style --version-intel=1.10 fixture/rar-test/rar-fixture
-          cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
           arm_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("arm64-110")' "${work}/hashes.json")"
           intel_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("x64-110")' "${work}/hashes.json")"
-          (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
-            1.10 1.10 "${arm_sha}" 1.00 1.10 "${intel_sha}")
 
-          # A non-version field alteration must not match the reviewed baseline.
-          cp "${work}/expected.rb" "${work}/tampered.rb"
-          printf '\n# unexpected change\n' >>"${work}/tampered.rb"
-          if cmp -s "${work}/expected.rb" "${work}/tampered.rb"; then
-            echo "::error::Unexpected recipe change was accepted"
-            exit 1
-          fi
+          # The production validator must reject every non-version/checksum mutation.
+          for mutation in url architecture stanza unrelated; do
+            MUTATION="${mutation}" python3 <<'PY'
+          import os
+          import pathlib
+
+          root = pathlib.Path(os.environ["FIXTURE_ROOT"])
+          source = (root / "expected.rb").read_text()
+          changes = {
+              "url": ("http://127.0.0.1:18743/", "http://127.0.0.1:18744/"),
+              "architecture": ('"arm64"', '"x64"'),
+              "stanza": ("  on_intel do", "  on_arm do"),
+              "unrelated": ('name "Synthetic RAR fixture"', 'name "Changed fixture"'),
+          }
+          old, new = changes[os.environ["MUTATION"]]
+          if source.count(old) < 1:
+              raise SystemExit("Fixture mutation target missing")
+          (root / "validation/Casks/rar.rb").write_text(source.replace(old, new, 1))
+          PY
+            if (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
+              1.00 1.10 "${arm_sha}" 1.00 1.10 "${intel_sha}") >"${work}/rejected.log" 2>&1; then
+              echo "::error::Validator accepted ${mutation} mutation"
+              exit 1
+            fi
+            if ! grep -Fq 'RAR recipe changed outside the expected architecture version/checksum fields' "${work}/rejected.log"; then
+              cat "${work}/rejected.log"
+              echo "::error::Validator rejected ${mutation} for an unexpected reason"
+              exit 1
+            fi
+          done
+
+          # Commit each true divergent baseline before converging the other architecture.
+          for first in arm intel; do
+            cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
+            if ! git -C "${work}/validation" show HEAD:Casks/rar.rb | cmp -s - "${work}/baseline.rb"; then
+              cp "${work}/baseline.rb" "${work}/validation/Casks/rar.rb"
+              git -C "${work}/validation" add Casks/rar.rb
+              git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
+                -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Restore synthetic baseline'
+            fi
+            git -C "${work}/validation" show HEAD:Casks/rar.rb | cmp - "${work}/baseline.rb"
+            brew bump-cask-pr --write-only --no-audit --no-style "--version-${first}=1.10" fixture/rar-test/rar-fixture
+            if [[ "${first}" == arm ]]; then
+              verify_case 1.10 1.00
+              next=intel
+              old_arm=1.10 old_intel=1.00
+              old_intel_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("x64-100")' "${work}/hashes.json")"
+              first_arm_sha="${arm_sha}" first_intel_sha="${old_intel_sha}"
+            else
+              verify_case 1.00 1.10
+              next=arm
+              old_arm=1.00 old_intel=1.10
+              old_arm_sha="$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).fetch("arm-100")' "${work}/hashes.json")"
+              first_arm_sha="${old_arm_sha}" first_intel_sha="${intel_sha}"
+            fi
+            cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
+            (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
+              1.00 "${old_arm}" "${first_arm_sha}" 1.00 "${old_intel}" "${first_intel_sha}")
+            git -C "${work}/validation" add Casks/rar.rb
+            git -C "${work}/validation" -c user.name='Fixture' -c user.email='fixture@example.com' \
+              -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm 'Diverged synthetic baseline'
+            git -C "${work}/validation" show HEAD:Casks/rar.rb | cmp - "${FIXTURE_RECIPE}"
+            brew bump-cask-pr --write-only --no-audit --no-style "--version-${next}=1.10" fixture/rar-test/rar-fixture
+            verify_case 1.10 1.10
+            cp "${FIXTURE_RECIPE}" "${work}/validation/Casks/rar.rb"
+            (cd "${work}/validation" && ruby "${work}/source/scripts/validate-update-diff.rb" rar-cask Casks/rar.rb \
+              "${old_arm}" 1.10 "${arm_sha}" "${old_intel}" 1.10 "${intel_sha}")
+          done
 
           cp "${work}/baseline.rb" "${FIXTURE_RECIPE}"
           http_status="$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18743/rarmacos-arm64-999.tar.gz)"

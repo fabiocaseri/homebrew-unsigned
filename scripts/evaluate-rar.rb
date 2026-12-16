@@ -13,9 +13,9 @@ if targets
     version = candidate.fetch("version")
     sha = candidate.fetch("sha256")
     abort "Invalid #{arch} candidate" unless version.match?(/\A\d+\.\d+\z/) && sha.match?(/\A[0-9a-f]{64}\z/)
-    pattern = /^  on_#{arch} do\n    version "[^"]+"\n    sha256 "[0-9a-f]{64}"\n  end$/
-    abort "Ambiguous #{arch} block" unless source.scan(pattern).length == 1
-    source.sub!(pattern) { "  on_#{arch} do\n    version \"#{version}\"\n    sha256 \"#{sha}\"\n  end" }
+    pattern = /^  on_#{arch} do\n    version "[^"]+"\n    sha256 "[0-9a-f]{64}"\n/
+    abort "Ambiguous #{arch} block" unless source.scan(pattern).length == 1 && source.scan(/^[ \t]*on_#{arch}\b/).length == 1
+    source.sub!(pattern) { "  on_#{arch} do\n    version \"#{version}\"\n    sha256 \"#{sha}\"\n" }
   end
 end
 
