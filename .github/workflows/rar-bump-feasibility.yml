@@ -131,7 +131,7 @@ jobs:
           result = {}
           [:arm, :intel].each do |arch|
             Homebrew::SimulateSystem.with(os: MacOS.version.to_sym, arch: arch) do
-              cask = Cask::CaskLoader.from_path(Pathname(ENV.fetch("FIXTURE_RECIPE")))
+              cask = Cask::CaskLoader.from_path(Pathname(ARGV.fetch(0)))
               result[arch] = { version: cask.version.to_s, sha256: cask.sha256.to_s, url: cask.url.to_s }
             end
           end
@@ -140,7 +140,7 @@ jobs:
 
           verify_case() {
             local arm="$1" intel="$2"
-            if ! brew ruby "${work}/inspect.rb" >"${work}/actual.json"; then
+            if ! brew ruby "${work}/inspect.rb" "${FIXTURE_RECIPE}" >"${work}/actual.json"; then
               echo "::error::Homebrew cask inspection failed"
               exit 1
             fi
