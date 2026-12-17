@@ -23,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Update Homebrew
         run: brew update-if-needed
@@ -226,9 +226,23 @@ jobs:
       - name: Homebrew audit
         shell: bash
         run: |
-          while IFS=$'\t' read -r name type; do
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP}/audit-coverage.XXXXXXXX")"
+          trap 'rm -rf "${work}"' EXIT
+          exec </dev/null
+          ruby -ryaml -e '
+            packages = YAML.safe_load(File.read("packages.yml"), aliases: false).fetch("packages")
+            rows = packages.map do |p|
+              name, type = p.fetch("name"), p.fetch("type")
+              abort "Invalid package record" unless name.is_a?(String) && name.match?(/\A[a-z0-9][a-z0-9@+._-]*\z/) && %w[cask formula].include?(type)
+              [name, type].join("\t")
+            end
+            abort "Empty or duplicate package list" if rows.empty? || rows.uniq.length != rows.length || packages.map { |p| p.fetch("name") }.uniq.length != rows.length
+            puts rows
+          ' > "${work}/expected"
+          : > "${work}/completed"
+          while IFS=$'\t' read -r name type <&3; do
             fq="local/unsigned/${name}"
-
             if [[ "${type}" == "cask" ]]; then
               brew trust --cask "${fq}"
               brew audit --cask --strict "${fq}"
@@ -236,13 +250,10 @@ jobs:
               brew trust --formula "${fq}"
               brew audit --formula --strict "${fq}"
             fi
-          done < <(
-            ruby -ryaml -e '
-              YAML.safe_load(File.read("packages.yml"), aliases: false).fetch("packages").each do |p|
-                puts [p.fetch("name"), p.fetch("type")].join("\t")
-              end
-            '
-          )
+            printf '%s\t%s\n' "${name}" "${type}" >> "${work}/completed"
+            echo "Audit completed: ${name} (${type})"
+          done 3< "${work}/expected"
+          cmp "${work}/expected" "${work}/completed" || { echo "::error::Incomplete audit coverage"; exit 1; }
 
       - name: Homebrew livecheck
         shell: bash
@@ -304,7 +315,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Update Homebrew
         run: brew update-if-needed
@@ -317,7 +328,24 @@ jobs:
       - name: Install and inspect Gatekeeper casks
         shell: bash
         run: |
-          while IFS=$'\t' read -r name dequarantine; do
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP}/security-coverage.XXXXXXXX")"
+          trap 'rm -rf "${work}"' EXIT
+          exec </dev/null
+          ruby -ryaml -e '
+            packages = YAML.safe_load(File.read("packages.yml"), aliases: false).fetch("packages")
+            rows = packages.map do |p|
+              next unless p.fetch("type") == "cask" && p["gatekeeper"]
+              name, flag = p.fetch("name"), p.fetch("gatekeeper").fetch("dequarantine")
+              abort "Invalid package record" unless name.is_a?(String) && name.match?(/\A[a-z0-9][a-z0-9@+._-]*\z/) && [true, false].include?(flag)
+              [name, flag].join("\t")
+            end
+            rows.compact!
+            abort "Empty or duplicate package list" if rows.empty? || rows.map { |row| row.split("\t").first }.uniq.length != rows.length
+            puts rows
+          ' > "${work}/packages"
+          : > "${work}/completed"
+          while IFS=$'\t' read -r name dequarantine <&3; do
             fq="local/unsigned/${name}"
 
             echo "::group::${name}"
@@ -326,7 +354,21 @@ jobs:
 
             targets_found=0
 
-            while IFS=$'\t' read -r artifact_type target; do
+            brew info --json=v2 --cask "${fq}" | ruby -rjson -e '
+              artifacts = JSON.parse(STDIN.read).fetch("casks").fetch(0).fetch("artifacts")
+              rows = artifacts.flat_map do |artifact|
+                %w[app binary].map do |type|
+                  next unless artifact.key?(type)
+                  target = artifact.fetch("target")
+                  abort "Invalid artifact target" unless target.is_a?(String) && !target.empty? && !target.match?(/[\t\r\n]/)
+                  [type, target].join("\t")
+                end.compact
+              end
+              abort "Empty or duplicate executable artifacts" if rows.empty? || rows.uniq.length != rows.length || rows.map { |row| row.split("\t", 2).last }.uniq.length != rows.length
+              puts rows
+            ' > "${work}/artifacts"
+            : > "${work}/inspected"
+            while IFS=$'\t' read -r artifact_type target <&4; do
               [[ -n "${artifact_type}" && -n "${target}" ]] || continue
               targets_found=$((targets_found + 1))
 
@@ -373,20 +415,10 @@ jobs:
                   echo "Quarantine attribute: absent (expected)"
                 fi
               fi
-            done < <(
-              brew info --json=v2 --cask "${fq}" |
-                ruby -rjson -e '
-                  data = JSON.parse(STDIN.read)
-
-                  data.fetch("casks").first.fetch("artifacts").each do |artifact|
-                    if artifact.key?("app") && artifact["target"]
-                      puts ["app", artifact.fetch("target")].join("\t")
-                    elsif artifact.key?("binary") && artifact["target"]
-                      puts ["binary", artifact.fetch("target")].join("\t")
-                    end
-                  end
-                '
-            )
+              printf '%s\t%s\n' "${artifact_type}" "${target}" >> "${work}/inspected"
+              echo "Inspected: ${name} ${artifact_type} ${target}"
+            done 4< "${work}/artifacts"
+            cmp "${work}/artifacts" "${work}/inspected" || { echo "::error::Incomplete artifact coverage for ${name}"; exit 1; }
 
             if [[ "${targets_found}" -eq 0 ]]; then
               echo "::error::${name}: no executable app or binary artifact found in brew info JSON"
@@ -394,14 +426,8 @@ jobs:
             fi
 
             brew uninstall --cask "${fq}"
+            printf '%s\t%s\n' "${name}" "${dequarantine}" >> "${work}/completed"
+            echo "Security completed: ${name}"
             echo "::endgroup::"
-          done < <(
-            ruby -ryaml -e '
-              YAML.safe_load(File.read("packages.yml"), aliases: false).fetch("packages").each do |p|
-                next unless p.fetch("type") == "cask"
-                gatekeeper = p["gatekeeper"]
-                next unless gatekeeper
-                puts [p.fetch("name"), gatekeeper.fetch("dequarantine")].join("\t")
-              end
-            '
-          )
+          done 3< "${work}/packages"
+          cmp "${work}/packages" "${work}/completed" || { echo "::error::Incomplete security coverage"; exit 1; }
