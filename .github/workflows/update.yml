@@ -23,7 +23,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Build package matrix
         id: matrix
@@ -64,14 +64,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Create GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AUTOMATION_APP_CLIENT_ID }}
           private-key: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}
@@ -120,6 +120,33 @@ jobs:
           PACKAGE_TYPE: ${{ matrix.package.type }}
         run: |
           fq="local/unsigned/${PACKAGE_NAME}"
+
+          if [[ "${PACKAGE_NAME}" == "rar" && "${PACKAGE_TYPE}" == "cask" ]]; then
+            recipe="$(brew --repository local/unsigned)/Casks/rar.rb"
+            brew ruby scripts/evaluate-rar.rb "${recipe}" > "${RUNNER_TEMP}/rar-current.json"
+            if ! ruby scripts/discover-rar.rb < "${RUNNER_TEMP}/rar-current.json" > "${RUNNER_TEMP}/rar-candidates.json"; then
+              cat "${RUNNER_TEMP}/rar-candidates.json"
+              echo "::error::RAR discovery is blocked; no recipe was modified."
+              exit 1
+            fi
+            brew ruby scripts/evaluate-rar.rb "${recipe}" "${RUNNER_TEMP}/rar-candidates.json" > "${RUNNER_TEMP}/rar-predicted.json"
+            ruby scripts/check-rar-candidates.rb "${RUNNER_TEMP}/rar-current.json" "${RUNNER_TEMP}/rar-candidates.json" "${RUNNER_TEMP}/rar-predicted.json" > "${RUNNER_TEMP}/rar-verified.json"
+            ruby -rjson <<'RUBY'
+          data = JSON.parse(File.read("#{ENV.fetch('RUNNER_TEMP')}/rar-verified.json"))
+          arm = data.fetch("arm")
+          intel = data.fetch("intel")
+          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |output|
+            %w[arm intel].each do |arch|
+              %w[current latest sha256 status].each { |key| output.puts "#{arch}_#{key}=#{data.fetch(arch).fetch(key)}" }
+            end
+            output.puts "current=arm-#{arm.fetch('current')}-intel-#{intel.fetch('current')}"
+            output.puts "latest=arm-#{arm.fetch('latest')}-intel-#{intel.fetch('latest')}"
+            output.puts "outdated=#{[arm, intel].any? { |item| item.fetch('status') == 'verified_update' }}"
+          end
+          puts JSON.pretty_generate(data)
+          RUBY
+            exit 0
+          fi
 
           if [[ "${PACKAGE_TYPE}" == "cask" ]]; then
             json="$(brew livecheck --json --cask "${fq}")"
@@ -214,11 +241,22 @@ jobs:
           PACKAGE_NAME: ${{ matrix.package.name }}
           PACKAGE_TYPE: ${{ matrix.package.type }}
           LATEST: ${{ steps.livecheck.outputs.latest }}
+          ARM_LATEST: ${{ steps.livecheck.outputs.arm_latest }}
+          INTEL_LATEST: ${{ steps.livecheck.outputs.intel_latest }}
+          ARM_STATUS: ${{ steps.livecheck.outputs.arm_status }}
+          INTEL_STATUS: ${{ steps.livecheck.outputs.intel_status }}
         run: |
           fq="local/unsigned/${PACKAGE_NAME}"
           tap_dir="$(brew --repository local/unsigned)"
 
-          if [[ "${PACKAGE_TYPE}" == "cask" ]]; then
+          if [[ "${PACKAGE_NAME}" == "rar" && "${PACKAGE_TYPE}" == "cask" ]]; then
+            recipe="Casks/rar.rb"
+            args=()
+            [[ "${ARM_STATUS}" == "verified_update" ]] && args+=("--version-arm=${ARM_LATEST}")
+            [[ "${INTEL_STATUS}" == "verified_update" ]] && args+=("--version-intel=${INTEL_LATEST}")
+            [[ ${#args[@]} -gt 0 ]] || { echo "::error::No RAR architecture to update"; exit 1; }
+            brew bump-cask-pr --write-only "${args[@]}" "${fq}"
+          elif [[ "${PACKAGE_TYPE}" == "cask" ]]; then
             recipe="Casks/${PACKAGE_NAME}.rb"
             brew bump-cask-pr \
               --write-only \
@@ -263,11 +301,24 @@ jobs:
           PACKAGE_TYPE: ${{ matrix.package.type }}
           CURRENT: ${{ steps.livecheck.outputs.current }}
           LATEST: ${{ steps.livecheck.outputs.latest }}
+          ARM_CURRENT: ${{ steps.livecheck.outputs.arm_current }}
+          ARM_LATEST: ${{ steps.livecheck.outputs.arm_latest }}
+          ARM_SHA: ${{ steps.livecheck.outputs.arm_sha256 }}
+          INTEL_CURRENT: ${{ steps.livecheck.outputs.intel_current }}
+          INTEL_LATEST: ${{ steps.livecheck.outputs.intel_latest }}
+          INTEL_SHA: ${{ steps.livecheck.outputs.intel_sha256 }}
         run: |
           if [[ "${PACKAGE_TYPE}" == "cask" ]]; then
             recipe="Casks/${PACKAGE_NAME}.rb"
           else
             recipe="Formula/${PACKAGE_NAME}.rb"
+          fi
+
+          if [[ "${PACKAGE_NAME}" == "rar" && "${PACKAGE_TYPE}" == "cask" ]]; then
+            ruby scripts/validate-update-diff.rb rar-cask "${recipe}" \
+              "${ARM_CURRENT}" "${ARM_LATEST}" "${ARM_SHA}" \
+              "${INTEL_CURRENT}" "${INTEL_LATEST}" "${INTEL_SHA}"
+            exit 0
           fi
 
           ruby scripts/validate-update-diff.rb \

@@ -26,7 +26,7 @@ Updates are submitted as pull requests and require manual review before merging.
 
 Package updates are checked automatically once per day.
 
-All packages are monitored with Homebrew `livecheck`, including packages whose recipes are intentionally configured for manual updates.
+Packages are monitored with Homebrew `livecheck`, including packages configured for manual updates. RAR uses architecture-specific vendor release discovery instead.
 
 When `update.release_url_template` is configured, update notifications include a direct link to the detected upstream release by substituting the latest version into the single `{version}` placeholder.
 
@@ -36,7 +36,7 @@ If Homebrew `livecheck` cannot determine a version for a package, the workflow r
 
 For packages with automatic updates enabled in `packages.yml`, the update workflow:
 
-1. runs Homebrew `livecheck` to detect a newer upstream release;
+1. detects newer upstream releases with Homebrew `livecheck` or, for RAR, architecture-specific vendor discovery;
 2. uses Homebrew's official bump tooling to update the package definition;
 3. verifies that only the expected package recipe was modified;
 4. validates that the recipe diff is within the allowed automatic-update policy;
@@ -47,6 +47,8 @@ For packages with automatic updates enabled in `packages.yml`, the update workfl
 Automatic update pull requests are never merged automatically.
 
 For casks, automatic updates are accepted only when the Homebrew-generated diff changes the expected current `version` value reported by `livecheck` to the detected latest version and updates the associated `sha256` stanza. Every other version stanza, including legacy compatibility pins, must remain unchanged. Any other recipe change causes the automatic update to stop for manual review.
+
+RAR discovery checks ARM and Intel releases independently. Before bumping, it verifies the vendor checksum, release identity, compatibility and the recipe's resolved artifact bytes for each architecture. A blocked or ambiguous candidate fails the RAR job without modifying the recipe. Its diff validator accepts only the expected per-architecture version and checksum changes; pull request names and descriptions show both architecture versions.
 
 Automatic Formula diff validation is intentionally fail-safe for now: Formula updates require manual handling until a Formula-specific automatic-update policy is defined.
 

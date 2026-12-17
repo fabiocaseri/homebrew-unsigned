@@ -3,6 +3,59 @@
 
 require "open3"
 
+if ARGV.first == "rar-cask"
+  require "rubygems/version"
+
+  _, recipe, arm_current, arm_latest, arm_sha, intel_current, intel_latest, intel_sha = ARGV
+  unless ARGV.length == 8 && recipe == "Casks/rar.rb"
+    abort "Usage: #{File.basename($PROGRAM_NAME)} rar-cask Casks/rar.rb <arm-current> <arm-latest> <arm-sha256> <intel-current> <intel-latest> <intel-sha256>"
+  end
+
+  abort "Missing recipe: #{recipe}" unless File.file?(recipe)
+  base, status = Open3.capture2("git", "show", "HEAD:#{recipe}")
+  abort "Unable to read #{recipe} from HEAD" unless status.success?
+  current = File.read(recipe)
+
+  unless base.scan(/^\s*version\s+/).length == 2 && base.scan(/^\s*sha256\b/).length == 2
+    abort "RAR base recipe must contain exactly two version and checksum stanzas"
+  end
+
+  expected = base.dup
+  changed = false
+  { "arm" => [arm_current, arm_latest, arm_sha], "intel" => [intel_current, intel_latest, intel_sha] }.each do |arch, (old_version, new_version, new_sha)|
+    unless [old_version, new_version].all? { |version| version.match?(/\A\d+(?:\.\d+)+\z/) } && new_sha.match?(/\A[0-9a-f]{64}\z/)
+      abort "Invalid #{arch} version or SHA-256"
+    end
+
+    comparison = Gem::Version.new(new_version) <=> Gem::Version.new(old_version)
+    abort "Refusing #{arch} downgrade" if comparison.negative?
+    abort "Ambiguous #{arch} version change" if comparison.zero? && old_version != new_version
+
+    block = /^  on_#{arch} do\n    version "([^"]+)"\n    sha256 "([0-9a-f]{64})"\n/
+    matches = base.to_enum(:scan, block).map { Regexp.last_match }
+    declarations = base.scan(/^[ \t]*on_#{arch}\b/)
+    abort "Ambiguous or unsupported #{arch} block" unless matches.length == 1 && declarations.length == 1
+    match = matches.first
+    abort "Unexpected #{arch} current version" unless match[1] == old_version
+
+    if old_version == new_version
+      abort "Unexpected #{arch} checksum change" unless match[2] == new_sha
+    else
+      abort "#{arch} checksum did not change" if match[2] == new_sha
+      changed = true
+    end
+
+    replacement = "  on_#{arch} do\n    version \"#{new_version}\"\n    sha256 \"#{new_sha}\"\n"
+    expected.sub!(block) { replacement }
+  end
+
+  abort "No architecture version changed" unless changed
+  abort "RAR recipe changed outside the expected architecture version/checksum fields" unless current == expected
+
+  puts "Automatic RAR update diff is safe for the expected architecture versions and checksums"
+  exit
+end
+
 def usage!
   abort "Usage: #{File.basename($PROGRAM_NAME)} <cask|formula> <recipe-path> <current-version> <latest-version>"
 end
